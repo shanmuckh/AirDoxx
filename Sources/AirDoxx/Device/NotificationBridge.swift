@@ -118,7 +118,9 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         defer { lock.lock(); busy = false; lock.unlock() }
 
         // Filter on the phone so only the relevant lines cross the network.
-        let pattern = "NotificationRecord\\(|^      flags=|^      mImportance=|^            when=|android\\.(title|text|bigText)="
+        // The header line is always there, so a phone without notifications isn't mistaken for a failed
+        // poll (grep fails when nothing matches) and its first notification isn't skipped.
+        let pattern = "^Current Notification Manager|NotificationRecord\\(|^      flags=|^      mImportance=|^            when=|android\\.(title|text|bigText)="
         guard let out = try? ADB.shared.run(["shell", "dumpsys notification --noredact | grep -E '\(pattern)'"],
                                             serial: serial, timeout: 8) else {
             Self.log("poll failed (adb)")
