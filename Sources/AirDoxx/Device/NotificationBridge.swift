@@ -24,7 +24,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private var serial: String?
     private var timer: DispatchSourceTimer?
     private var busy = false
-    private var seen: [String: String] = [:]   // key -> fingerprint (when + text)
+    private var seen: [String: Set<String>] = [:]   // key -> fingerprints (when + text)
     private var primed = false
     private let lock = NSLock()
 
@@ -129,13 +129,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         lock.lock()
         let firstPass = !primed
         primed = true
-        var fresh: [PhoneNotification] = []
-        var current: [String: String] = [:]
-        for n in records {
-            let fingerprint = n.when + "|" + n.text
-            current[n.key] = fingerprint
-            if !firstPass, seen[n.key] != fingerprint, Self.shouldForward(n) { fresh.append(n) }
-        }
+        let (new, current) = Self.changes(in: records, since: seen)
+        let fresh = firstPass ? [] : new.filter(Self.shouldForward)
         seen = current
         lock.unlock()
 
@@ -148,6 +143,21 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             }
             post(n)
         }
+    }
+
+    /// Compares a poll with the previous one: what is new or changed, and what to remember next time.
+    /// A key can cover several notifications when its tag was cut off by a line break, so each key
+    /// keeps all of its fingerprints.
+    static func changes(in records: [PhoneNotification], since seen: [String: Set<String>])
+        -> (new: [PhoneNotification], current: [String: Set<String>]) {
+        var new: [PhoneNotification] = []
+        var current: [String: Set<String>] = [:]
+        for n in records {
+            let fingerprint = n.when + "|" + n.text
+            current[n.key, default: []].insert(fingerprint)
+            if seen[n.key]?.contains(fingerprint) != true { new.append(n) }
+        }
+        return (new, current)
     }
 
     static func shouldForward(_ n: PhoneNotification) -> Bool {
@@ -172,7 +182,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
                 var n = PhoneNotification()
                 if let pkg = value(after: "pkg=", in: line) { n.pkg = String(pkg.prefix { $0 != " " }) }
                 if let key = value(after: " key=", in: line) {
-                    n.key = String(key.prefix { $0 != " " && $0 != ":" })
+                    // The tag inside the key can hold colons and spaces (Instagram: "…;direct_v2:<chat>").
+                    n.key = key.range(of: ": Notification(").map { String(key[..<$0.lowerBound]) } ?? key.trimmed
                 } else {
                     // Long tags (e.g. WhatsApp) wrap the header before "key=": build one from pkg/id/tag.
                     let id = value(after: " id=", in: line).map { String($0.prefix { $0 != " " }) } ?? "?"
