@@ -73,6 +73,14 @@ else
     echo "!!  scrcpy server not found: the app will look for a Homebrew install at runtime (brew install scrcpy)"
 fi
 
+# --- Reply helper ------------------------------------------------------------------
+# Runs on the phone while connected, so notifications can be answered from the Mac.
+if ./scripts/build_helper.sh "$CONTENTS/Resources/reply-helper.jar"; then
+    echo "==> Bundling the reply helper"
+else
+    echo "!!  Reply helper not built (needs a JDK and the Android SDK): notifications won't have a Reply button"
+fi
+
 # --- adb -----------------------------------------------------------------------
 ADB_BIN="${ADB:-$(command -v adb || true)}"
 [[ -z "$ADB_BIN" && -x /opt/homebrew/bin/adb ]] && ADB_BIN=/opt/homebrew/bin/adb

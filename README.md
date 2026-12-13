@@ -49,6 +49,7 @@ The previous version is kept on the [`v1` branch](https://github.com/shanmuckh/A
 
 ### Phone to Mac
 - **Notifications:** phone notifications appear as Mac notifications. Click one to open that app on the phone.
+- **Reply from the Mac:** messages that can be answered on the phone get a **Reply** button. The text goes through the app's own reply action, and AirDoxx never saves it.
 - **Universal Clipboard:** copy on one device and paste on the other, automatically, in both directions.
 
 ### Input and Mac keys
@@ -100,6 +101,8 @@ brew install scrcpy
 ```bash
 ./scripts/build_app.sh --install
 ```
+The Reply button also needs a JDK and the Android SDK when building. Without them the app builds without it.
+
 This builds AirDoxx and installs it in **/Applications**, so it shows up in Finder, Launchpad and Spotlight. The script copies `adb` and the scrcpy server into the app bundle.
 
 To build the release DMG instead, run `./scripts/build_app.sh --release`. It produces a universal app, `build/AirDoxx.dmg` and a SHA-256 checksum, and copies the DMG to `docs/download/` for the website. If `dmgbuild` is installed (`pip install dmgbuild`), the DMG gets the styled drag-to-Applications window.
@@ -118,6 +121,8 @@ The website lives in `docs/` and is plain HTML, CSS and JavaScript. To publish i
 
 ## How it works
 AirDoxx copies the open-source [scrcpy](https://github.com/Genymobile/scrcpy) server (Apache-2.0) to the phone and starts it there. It then talks to the server over an `adb forward` tunnel using scrcpy's v5.0.1 wire protocol.
+
+For replies it starts a second small helper the same way (`PhoneHelper/`). It isn't installed, and it ends and deletes itself when AirDoxx disconnects.
 
 The protocol client, video and audio pipeline, input, notification bridge, clipboard and UI are all written in Swift.
 

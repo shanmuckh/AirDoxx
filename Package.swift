@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "AirDoxx",
             path: "Sources/AirDoxx"
+        ),
+        .testTarget(
+            name: "AirDoxxTests",
+            dependencies: ["AirDoxx"],
+            path: "Tests/AirDoxxTests"
         )
     ]
 )

@@ -24,9 +24,17 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private var serial: String?
     private var timer: DispatchSourceTimer?
     private var busy = false
-    private var seen: [String: String] = [:]   // key -> fingerprint (when + text)
+    private var seen: [String: Set<String>] = [:]   // key -> fingerprints (when + text)
     private var primed = false
     private let lock = NSLock()
+    private let replies = PhoneReplies()
+    private var ownReplies = OwnReplies()
+    private var unsentReplies: [String: String] = [:]   // Mac notification -> text, only in memory (main thread)
+
+    private enum Action {
+        static let reply = "reply", copy = "copyReply"
+        static let replyCategory = "phone.reply", failedCategory = "phone.replyFailed"
+    }
 
     /// Privacy-safe diagnostics (counts and package names only): ~/Library/Logs/AirDoxx/notifications.log
     private static let logURL: URL = {
@@ -46,7 +54,15 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
 
     override init() {
         super.init()
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let reply = UNTextInputNotificationAction(identifier: Action.reply, title: "Reply", options: [],
+                                                  textInputButtonTitle: "Send", textInputPlaceholder: "Message")
+        let copy = UNNotificationAction(identifier: Action.copy, title: "Copy Reply", options: [])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Action.replyCategory, actions: [reply], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Action.failedCategory, actions: [copy], intentIdentifiers: []),
+        ])
     }
 
     static func requestPermission(completion: @escaping (Bool) -> Void) {
@@ -88,6 +104,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             Self.log("mac notification permission: \(settings.authorizationStatus.rawValue) (2=authorized) alerts=\(settings.alertSetting.rawValue)")
         }
+        replies.start(serial: serial)
         guard timer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         t.schedule(deadline: .now() + 1, repeating: 4)
@@ -99,6 +116,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     func stop() {
         timer?.cancel()
         timer = nil
+        replies.stop()
     }
 
     /// Posts a notification on the phone (via adb) to check the whole phone -> Mac path.
@@ -118,7 +136,9 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         defer { lock.lock(); busy = false; lock.unlock() }
 
         // Filter on the phone so only the relevant lines cross the network.
-        let pattern = "NotificationRecord\\(|^      flags=|^      mImportance=|^            when=|android\\.(title|text|bigText)="
+        // The header line is always there, so a phone without notifications isn't mistaken for a failed
+        // poll (grep fails when nothing matches) and its first notification isn't skipped.
+        let pattern = "^Current Notification Manager|NotificationRecord\\(|^      flags=|^      mImportance=|^            when=|android\\.(title|text|bigText)="
         guard let out = try? ADB.shared.run(["shell", "dumpsys notification --noredact | grep -E '\(pattern)'"],
                                             serial: serial, timeout: 8) else {
             Self.log("poll failed (adb)")
@@ -129,13 +149,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         lock.lock()
         let firstPass = !primed
         primed = true
-        var fresh: [PhoneNotification] = []
-        var current: [String: String] = [:]
-        for n in records {
-            let fingerprint = n.when + "|" + n.text
-            current[n.key] = fingerprint
-            if !firstPass, seen[n.key] != fingerprint, Self.shouldForward(n) { fresh.append(n) }
-        }
+        let (new, current) = Self.changes(in: records, since: seen)
+        let fresh = firstPass ? [] : new.filter { Self.shouldForward($0) && !ownReplies.consume($0) }
         seen = current
         lock.unlock()
 
@@ -147,6 +162,38 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
                 DispatchQueue.main.async { self.onCode?(code, app) }
             }
             post(n)
+        }
+    }
+
+    /// Compares a poll with the previous one: what is new or changed, and what to remember next time.
+    /// A key can cover several notifications when its tag was cut off by a line break, so each key
+    /// keeps all of its fingerprints.
+    static func changes(in records: [PhoneNotification], since seen: [String: Set<String>])
+        -> (new: [PhoneNotification], current: [String: Set<String>]) {
+        var new: [PhoneNotification] = []
+        var current: [String: Set<String>] = [:]
+        for n in records {
+            let fingerprint = n.when + "|" + n.text
+            current[n.key, default: []].insert(fingerprint)
+            if seen[n.key]?.contains(fingerprint) != true { new.append(n) }
+        }
+        return (new, current)
+    }
+
+    /// Apps add your reply to their notification, which would come back to the Mac as a new message.
+    /// Each reply hides one such update, and only for a short time: the other person may write the same.
+    struct OwnReplies {
+        private var sent: [String: (text: String, until: Date)] = [:]
+
+        mutating func add(_ text: String, key: String, now: Date = Date()) {
+            sent[key] = (text.trimmed, now.addingTimeInterval(30))
+        }
+        mutating func remove(key: String) { sent[key] = nil }
+
+        mutating func consume(_ n: PhoneNotification, now: Date = Date()) -> Bool {
+            guard let reply = sent[n.key], now < reply.until, n.text.trimmed == reply.text else { return false }
+            sent[n.key] = nil
+            return true
         }
     }
 
@@ -172,7 +219,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
                 var n = PhoneNotification()
                 if let pkg = value(after: "pkg=", in: line) { n.pkg = String(pkg.prefix { $0 != " " }) }
                 if let key = value(after: " key=", in: line) {
-                    n.key = String(key.prefix { $0 != " " && $0 != ":" })
+                    // The tag inside the key can hold colons and spaces (Instagram: "…;direct_v2:<chat>").
+                    n.key = key.range(of: ": Notification(").map { String(key[..<$0.lowerBound]) } ?? key.trimmed
                 } else {
                     // Long tags (e.g. WhatsApp) wrap the header before "key=": build one from pkg/id/tag.
                     let id = value(after: " id=", in: line).map { String($0.prefix { $0 != " " }) } ?? "?"
@@ -211,10 +259,37 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         content.sound = .default
         content.threadIdentifier = n.pkg
         content.userInfo = ["pkg": n.pkg]
+        if let target = replies.target(key: n.key, when: n.when) {
+            content.categoryIdentifier = Action.replyCategory
+            content.userInfo = ["pkg": n.pkg, "bridgeKey": n.key, "replyKey": target.key, "replyChat": target.chat]
+        }
         let request = UNNotificationRequest(identifier: "phone-\(n.key)-\(n.when)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
             if let error { Self.log("post failed for \(n.pkg): \(error.localizedDescription)") }
         }
+    }
+
+    private func reply(_ text: String, to target: ReplyTarget, bridgeKey: String, pkg: String) {
+        lock.lock(); ownReplies.add(text, key: bridgeKey); lock.unlock()
+        replies.send(text, to: target) { [weak self] failure in
+            Self.log("reply to \(pkg): \(failure.map { "\($0)" } ?? "accepted")")
+            guard let self, let failure else { return }
+            self.lock.lock(); self.ownReplies.remove(key: bridgeKey); self.lock.unlock()
+            self.reportUnsent(text, failure: failure, pkg: pkg)
+        }
+    }
+
+    private func reportUnsent(_ text: String, failure: ReplyFailure, pkg: String) {
+        let id = "reply-failed-\(UUID().uuidString)"
+        unsentReplies[id] = text
+        let content = UNMutableNotificationContent()
+        content.title = failure == .noAnswer ? "Reply not confirmed" : "Reply not sent"
+        content.subtitle = Self.appName(for: pkg)
+        content.body = failure.explanation
+        content.sound = .default
+        content.categoryIdentifier = Action.failedCategory
+        content.userInfo = ["pkg": pkg]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 
     /// Finds a one-time passcode (OTP) in notification text: a 4–8 digit run near a word like
@@ -270,8 +345,24 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let pkg = response.notification.request.content.userInfo["pkg"] as? String {
-            DispatchQueue.main.async { self.onOpen?(pkg) }
+        let info = response.notification.request.content.userInfo
+        let pkg = info["pkg"] as? String
+        switch response.actionIdentifier {
+        case Action.reply:
+            if let text = (response as? UNTextInputNotificationResponse)?.userText, !text.trimmed.isEmpty,
+               let key = info["replyKey"] as? String, let chat = info["replyChat"] as? String {
+                reply(text, to: ReplyTarget(key: key, chat: chat), bridgeKey: info["bridgeKey"] as? String ?? key,
+                      pkg: pkg ?? "")
+            }
+        case Action.copy:
+            let id = response.notification.request.identifier
+            DispatchQueue.main.async {
+                guard let text = self.unsentReplies.removeValue(forKey: id) else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        default:
+            if let pkg { DispatchQueue.main.async { self.onOpen?(pkg) } }
         }
         completionHandler()
     }
